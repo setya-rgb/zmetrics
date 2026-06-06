@@ -1,0 +1,513 @@
+#!/bin/sh
+# zmetrics - Code complexity analyzer for shell scripts (Zsh version)
+# This wrapper ensures execution under Zsh.
+
+# If already running under Zsh, continue.
+if [ -n "$ZSH_VERSION" ]; then
+    # Re-execute the script with Zsh for the rest (skip this block)
+    # We'll just let it fall through to the Zsh code below.
+    :
+else
+    # Not Zsh: try to re-exec with Zsh
+    if command -v zsh >/dev/null 2>&1; then
+        exec zsh "$0" "$@"
+    else
+        echo "Error: zsh is required but not found." >&2
+        exit 1
+    fi
+fi
+
+# === Zsh code starts here ==================================================
+# At this point we are guaranteed to be running under Zsh.
+
+# Zsh options
+emulate -L zsh -o err_exit -o no_unset
+setopt localoptions pipefail extendedglob
+
+# --- Global settings -------------------------------------------------------
+VERSION='0.5.0'
+MARK="@ZMETRICS_LINENO@"
+
+# Whitespace
+SPACES=$' \t'
+TAB=${SPACES[2]}
+
+# Shell detection (use defaults for unset variables)
+SHELL_VERSION=''
+INDENT="$TAB"                     # default (tabs)
+if [[ -n ${BASH_VERSION:-} ]]; then
+    SHELL_VERSION="bash $BASH_VERSION"
+    INDENT='    '                 # 4 spaces
+elif [[ -n ${ZSH_VERSION:-} ]]; then
+    SHELL_VERSION="zsh $ZSH_VERSION"
+elif [[ -n ${YASH_VERSION:-} ]]; then
+    SHELL_VERSION="yash $YASH_VERSION"
+    INDENT='   '                  # 3 spaces
+elif [[ ${KSH_VERSION:-} == *MIRBSD* ]]; then
+    SHELL_VERSION="mksh $KSH_VERSION"
+fi
+
+# Color support (if stdout is a terminal)
+typeset -g COLOR=''
+[[ -t 1 ]] && COLOR=1
+
+# --- Utilities -------------------------------------------------------------
+error() {
+    if [[ -n $COLOR ]]; then
+        print -P "%F{red}%B$*%b%f" >&2
+    else
+        print "$*" >&2
+    fi
+}
+
+abort() {
+    error "$@"
+    exit 1
+}
+
+usage() {
+    cat <<HERE
+Usage: zmetrics [options] files...
+
+  -s, --shell           The path of shell to use as parser [default: bash]
+                          Supported shells: bash, mksh, yash, zsh
+      --[no-]color      Enable / Disable color [default: enabled]
+      --csv             Generate CSV output
+  -p, --pretty          Format pretty with wrapper function(s)
+  -d, --debug           Display parsed data for debug instead of report
+  -v, --version         Display the version
+  -h, --help            You're looking at it
+HERE
+}
+
+# --- Array operations (Zsh native stacks) ---------------------------------
+array_push() {
+    local name=$1; shift
+    eval "typeset -ga $name"
+    for val in "$@"; do
+        eval "${name}+=(\"\$val\")"
+    done
+}
+
+array_pop() {
+    local name=$1; shift
+    eval "local __len=\${#$name[@]}"
+    (( __len )) || return 1
+    for var in "$@"; do
+        eval "$var=\${${name}[-1]}"
+        eval "${name}[ -1 ]=()"
+    done
+}
+
+array_shift() {
+    local name=$1; shift
+    eval "local __len=\${#$name[@]}"
+    (( __len )) || return 1
+    for var in "$@"; do
+        eval "$var=\${${name}[1]}"
+        eval "${name}[1]=()"
+    done
+}
+
+array_empty() {
+    eval "(( \${#$1[@]} == 0 ))"
+}
+
+# --- Basic file metrics ----------------------------------------------------
+# count lines, comment lines, blank lines, max indent (in indent_width units)
+count() {
+    integer lines=0 comment_lines=0 blank_lines=0 max_indent=0
+    local indent_width=$1 line
+
+    while IFS= read -r line || [[ -n $line ]]; do
+        (( lines++ ))
+        if [[ $line =~ '^[[:space:]]*#' ]]; then
+            (( comment_lines++ ))
+        fi
+        if [[ -z ${line##[[:space:]]##} ]]; then
+            (( blank_lines++ ))
+        fi
+        local leading=${line%%[^$SPACES]*}
+        (( ${#leading} > max_indent )) && max_indent=${#leading}
+    done
+
+    integer max_indent_units=$(( max_indent / indent_width ))
+    eval "$2=$lines $3=$comment_lines $4=$blank_lines $5=$max_indent_units"
+}
+
+# is_empty_file: return 0 if file contains only whitespace/comments
+is_empty_file() {
+    local line
+    while IFS= read -r line; do
+        line=${line%%#*}
+        [[ -n ${line##[[:space:]]##} ]] && return 1
+    done
+    return 0
+}
+
+# repeat_string var count char
+repeat_string() {
+    integer cnt=$2
+    local __out=''
+    while (( cnt-- > 0 )); do
+        __out+="$3"
+    done
+    eval "$1=\$__out"
+}
+
+# --- Line peeler (remove wrapper indent) -----------------------------------
+peel() {
+    integer skip=$1
+    local line
+    for (( ; skip > 0; skip-- )); do
+        IFS= read -r line || break
+    done
+    while IFS= read -r line; do
+        print -r -- "$line"
+    done
+}
+
+# --- Pretty printer (adds wrapper functions) ------------------------------
+pretty() {
+    integer level=$1
+    for (( i=0; i<level; i++ )); do
+        echo 'zmetrics_wrapper() {'
+    done
+
+    # mark line numbers
+    sed -E \
+        -e "s/([^[:space:]\$'\"();&|<>=@!*?+])([[:space:]]*\([[:space:]]*\))/\1_L${MARK}\2/g" \
+        -e "s/^[[:space:]]*function[[:space:]]+[^[:space:]\$'\"();&|<>]+/&_L${MARK}/g" \
+        -e "s/[;&|(][[:space:]]*function[[:space:]]+[^[:space:]\$'\"();&|<>]+/&_L${MARK}/g" \
+        -e "s/_L${MARK}_L${MARK}/_L${MARK}/g"
+
+    for (( i=0; i<level; i++ )); do
+        echo '}'
+    done
+    echo 'typeset -fp zmetrics_wrapper 2>/dev/null || typeset -f zmetrics_wrapper'
+}
+
+# --- Main parsing ----------------------------------------------------------
+parse() {
+    integer level=$1
+    local base indent nindent pindent=0 ccn=1 lloc=0
+    local line next_line next eof=0
+
+    repeat_string base "$level" "$INDENT"
+    integer bindent=${#base}
+
+    typeset -a indent_stack func_stack ccn_stack lloc_stack
+
+    IFS= read -r next_line || eof=1
+    indent=${next_line%%[^$SPACES]*}
+    next=${next_line#$indent}
+    nindent=${#indent}
+
+    while (( ! eof )); do
+        local current="$next"
+        local current_line="$next_line"
+        local cindent=$nindent
+        local mark
+
+        IFS= read -r next_line || eof=1
+        indent=${next_line%%[^$SPACES]*}
+        next=${next_line#$indent}
+        nindent=${#indent}
+
+        if (( cindent < bindent )); then
+            print "   |~  |${current_line#$base}"
+            continue
+        fi
+
+        # determine mark type
+        case $current in
+            (*"() {"|*"()"|*"() "*)
+                mark="*f "
+                ;;
+            ("{"|"{"*|"}"|"}"*|"};"|"} ;;"|"else")
+                mark="   "
+                ;;
+            ("("|")"|");;"|"(*)"*";;"|"")
+                mark="   "
+                ;;
+            ("then"|"(*)"*";;"|*"("*")"*";;")
+                mark="  c"
+                ;;
+            ("*)"|"(*)"*)
+                mark="   "
+                ;;
+            (*)
+                if [[ -z $next ]]; then
+                    case $current in
+                        (*")") mark="  c" ;;
+                        (*)    mark="   " ;;
+                    esac
+                elif (( cindent < nindent )); then
+                    case $current in
+                        (*" then") mark="* c" ;;
+                        (*" do")   mark="* l" ;;
+                        ("do")     mark="  l" ;;
+                        (*")")     mark="  c" ;;
+                        (*)        mark="   " ;;
+                    esac
+                elif (( cindent < pindent )); then
+                    case $current in
+                        ("fi"|"fi "*|"fi;"|"fi ;;"|"esac"|"esac "*|"esac;"|"esac ;;"|"done"|"done "*|"done;"|"done ;;")
+                            mark="   " ;;
+                        (*) mark="   " ;;
+                    esac
+                else
+                    mark="   "
+                fi
+                ;;
+        esac
+        pindent=$cindent
+
+        integer indent_width=$(( cindent - bindent ))
+        local indent_str
+        if (( indent_width < 10 )); then
+            indent_str="  $indent_width"
+        else
+            indent_str=" $indent_width"
+        fi
+        print "${indent_str}|${mark}|${current_line#$base}"
+    done
+}
+
+# analyze() reads parse output and computes LLOC/CCN per function
+analyze() {
+    integer ccn=1 lloc=0
+    typeset -a indent_stack func_stack ccn_stack lloc_stack
+    local func_name file_info
+
+    integer lines_total comment_total blank_total
+    read -r lines_total comment_total blank_total <<<"$1|$2:$3:$4"
+    print "0 0 <begin> $1|$lines_total:$comment_total:$blank_total"
+
+    local indent mark line
+    while IFS='|' read -r indent mark line; do
+        [[ $mark == *'~'* ]] && continue
+
+        # closing brace → pop function
+        if [[ $line == *('}')* ]] && ! array_empty indent_stack; then
+            local last_indent; array_pop indent_stack last_indent
+            if [[ $last_indent == $indent ]]; then
+                print "$lloc $ccn $func_stack[-1] $file_info"
+                array_pop func_stack func_name
+                array_pop ccn_stack ccn
+                array_pop lloc_stack lloc
+            else
+                array_push indent_stack "$last_indent"
+            fi
+        fi
+
+        [[ $mark == *'*'* ]] && (( lloc++ ))
+        [[ $mark == *[cl]* ]] && (( ccn++ ))
+
+        # function start
+        if [[ $mark == *'f'* ]]; then
+            func_name=${line%%'()'*}
+            func_name=${func_name##*(${SPACES})}
+            local lineno=${func_name##*_L}
+            if [[ $lineno != $func_name ]]; then
+                func_name=${func_name%_L*}:$lineno
+            fi
+            array_push indent_stack "$indent" func_stack "$func_name" \
+                       ccn_stack "$ccn" lloc_stack "$lloc"
+            ccn=1 lloc=0
+        fi
+    done
+
+    print "$lloc $ccn <main> $1"
+    print "0 0 <end> $1|$lines_total:$comment_total:$blank_total"
+}
+
+# --- Reporting -------------------------------------------------------------
+default_report() {
+    echo "=============================================================================="
+    echo "  LLOC  CCN  Location"
+    echo "------------------------------------------------------------------------------"
+    integer file_count=0 func_count_all=0
+    typeset -a file_list nloc_list lines_list comment_list blank_list
+    typeset -a total_lloc total_ccn total_func_count
+
+    local lloc ccn func file
+    while read -r lloc ccn func file; do
+        if [[ $func == '<begin>' ]]; then
+            total_lloc+=0 total_ccn+=0 total_func_count+=0
+            (( file_count++ ))
+            continue
+        fi
+        if [[ $func == '<end>' ]]; then
+            local file_metrics=${file##*'|'} file=${file%%'|'*}
+            local lines comment blank
+            IFS=':' read -r lines comment blank <<<"$file_metrics"
+            file_list+=("$file")
+            nloc_list+=($(( lines - comment - blank )))
+            lines_list+=($lines) comment_list+=($comment) blank_list+=($blank)
+            continue
+        fi
+        total_lloc[-1]=$(( total_lloc[-1] + lloc ))
+        total_ccn[-1]=$(( total_ccn[-1] + ccn ))
+        total_func_count[-1]=$(( total_func_count[-1] + 1 ))
+        (( func_count_all++ ))
+        printf '%6d %4d  %s %s\n' "$lloc" "$ccn" "$func" "$file"
+    done
+    echo "------------------------------------------------------------------------------"
+    printf ' %d file(s), %d function(s) analyzed. [%s]\n' \
+           "$file_count" "$func_count_all" "$SHELL_VERSION"
+    echo
+    echo "=============================================================================="
+    echo " NLOC    NLOC  LLOC    LLOC    CCN Func File (lines:comment:blank)"
+    echo "total     avg total     avg    avg  cnt"
+    echo "------------------------------------------------------------------------------"
+
+    integer total_lloc_all=0 total_ccn_all=0 total_func_all=0 total_nloc_all=0
+    integer total_lines_all=0 total_comments_all=0 total_blanks_all=0
+
+    for (( i=1; i<=$#file_list; i++ )); do
+        integer nloc=${nloc_list[$i]}
+        integer lloc_total=${total_lloc[$i]}
+        integer ccn_total=${total_ccn[$i]}
+        integer func_cnt=${total_func_count[$i]}
+        integer lines=${lines_list[$i]}
+        integer comments=${comment_list[$i]}
+        integer blanks=${blank_list[$i]}
+
+        (( total_lloc_all += lloc_total ))
+        (( total_ccn_all += ccn_total ))
+        (( total_func_all += func_cnt ))
+        (( total_nloc_all += nloc ))
+        (( total_lines_all += lines ))
+        (( total_comments_all += comments ))
+        (( total_blanks_all += blanks ))
+
+        printf '%5d %7.2f %5d %7.2f %6.2f %4d %s (%d:%d:%d)\n' \
+               "$nloc" "$(( 1.0 * nloc / (func_cnt ? func_cnt : 1) ))" \
+               "$lloc_total" "$(( 1.0 * lloc_total / (func_cnt ? func_cnt : 1) ))" \
+               "$(( 1.0 * ccn_total / (func_cnt ? func_cnt : 1) ))" \
+               "$func_cnt" "$file_list[$i]" "$lines" "$comments" "$blanks"
+    done
+
+    echo "------------------------------------------------------------------------------"
+    echo
+    echo "=============================================================================="
+    echo " NLOC    NLOC  LLOC    LLOC    CCN Func File    lines comment   blank"
+    echo "total     avg total     avg    avg  cnt  cnt    total   total   total"
+    echo "------------------------------------------------------------------------------"
+    integer denom=$(( total_func_all ? total_func_all : 1 ))
+    printf '%5d %7.2f %5d %7.2f %6.2f %4d %4d  %7d %7d %7d\n' \
+           "$total_nloc_all" "$(( 1.0 * total_nloc_all / denom ))" \
+           "$total_lloc_all" "$(( 1.0 * total_lloc_all / denom ))" \
+           "$(( 1.0 * total_ccn_all / denom ))" \
+           "$total_func_all" "$file_count" \
+           "$total_lines_all" "$total_comments_all" "$total_blanks_all"
+    echo "------------------------------------------------------------------------------"
+}
+
+csv_report() {
+    echo 'file,func,lineno,lloc,ccn,lines,comment,blank'
+    local lloc ccn func file
+    while read -r lloc ccn func file; do
+        integer lineno=0 lines=0 comment=0 blank=0
+        if [[ $func == '<begin>' || $func == '<end>' ]]; then
+            local file_metrics=${file##*'|'} file=${file%%'|'*}
+            IFS=':' read -r lines comment blank <<<"$file_metrics"
+        fi
+        if [[ $func == *:* ]]; then
+            lineno=${func##*:}
+            func=${func%:*}
+        fi
+        print -r -- "\"$file\",\"$func\",$lineno,$lloc,$ccn,$lines,$comment,$blank"
+    done
+}
+
+# --- Dispatch --------------------------------------------------------------
+proxy() {
+    eval "$1() { $2 \"\$@\"; }"
+}
+
+init_mode() {
+    case $1 in
+        default) proxy report default_report ;;
+        csv)     proxy report csv_report ;;
+        debug)   proxy analyze 'title'; proxy report 'passthrough' ;;
+        pretty)  proxy analyze 'title'; proxy report 'passthrough'; proxy parse 'passthrough'; proxy peel 'passthrough' ;;
+    esac
+}
+
+title() {
+    echo "[$1]"
+    cat
+    echo
+}
+
+passthrough() { cat; }
+
+# --- Main processing -------------------------------------------------------
+main() {
+    local mode=$1; shift
+    local file
+
+    for file in "$@"; do
+        [[ -f $file ]] || { error "'$file' is not a file."; continue; }
+        is_empty_file < "$file" && continue
+        integer lines comment_lines blank_lines max_indent
+        count ${#INDENT} < "$file" lines comment_lines blank_lines max_indent
+        process "$max_indent" < "$file" | analyze "$file" "$lines" "$comment_lines" "$blank_lines"
+    done | report
+}
+
+process() {
+    integer indent_level=$1
+    pretty "$indent_level" | peel "$indent_level" | parse "$indent_level"
+}
+
+# --- Option parsing (Zsh style) -------------------------------------------
+# Ensure zsh modules are available
+zmodload zsh/zutil 2>/dev/null || abort "zsh/zutil module not available"
+
+local shell='bash' mode='default' params=()
+local -A opts
+zparseopts -D -A opts - \
+    -shell: s: -color -no-color -csv -pretty -debug -version -help \
+    h - v
+
+if [[ -n ${opts[(i)-h]} || -n ${opts[(i)--help]} ]]; then
+    usage
+    exit 0
+fi
+if [[ -n ${opts[(i)-v]} || -n ${opts[(i)--version]} ]]; then
+    print "$VERSION"
+    exit 0
+fi
+if [[ -n ${opts[(i)--color]} ]]; then
+    COLOR=1
+elif [[ -n ${opts[(i)--no-color]} ]]; then
+    COLOR=''
+fi
+if [[ -n ${opts[(i)--csv]} ]]; then
+    mode='csv'
+fi
+if [[ -n ${opts[(i)-p]} || -n ${opts[(i)--pretty]} ]]; then
+    mode='pretty'
+fi
+if [[ -n ${opts[(i)-d]} || -n ${opts[(i)--debug]} ]]; then
+    mode='debug'
+fi
+if [[ -n ${opts[(i)-s]} || -n ${opts[(i)--shell]} ]]; then
+    shell=${opts[-s]:-${opts[--shell]}}
+fi
+
+# remaining arguments are files
+params=("$@")
+
+# --- Recursive call with selected shell -----------------------------------
+if [[ $shell != '-' ]]; then
+    command -v "$shell" >/dev/null 2>&1 || abort "'$shell' not found."
+    exec "$shell" "$0" "$@" --shell -
+fi
+
+# --- Final execution -------------------------------------------------------
+init_mode "$mode"
+main "$mode" "${params[@]}"
